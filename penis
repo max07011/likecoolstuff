@@ -1,0 +1,130 @@
+
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+
+CATEGORY_ACTIONS = {
+	"not_connected": lambda reading: print("not connected"),
+	"low_concentration": lambda reading: print("low concentration"),
+	"medium_concentration": lambda reading: print("medium concentration"),
+	"high_concentration": lambda reading: print("high concentration"),
+}
+
+
+def run_category_action(category, reading):
+	action = CATEGORY_ACTIONS.get(category)
+	if action is None:
+		print(json.dumps({"error": "unknown_category", "category": category}))
+		return
+	action(reading)
+
+
+def read_packets(port):
+	buffer = bytearray()
+	while True:
+		buffer.extend(port.read(max(1, port.in_waiting)))
+		while True:
+			start = buffer.find(b"\xaa\xaa")
+			if start < 0:
+				buffer[:] = buffer[-1:] if buffer.endswith(b"\xaa") else b""
+				break
+			del buffer[:start]
+			if len(buffer) < 3:
+				break
+			length = buffer[2]
+			if length > 169:
+				del buffer[0]
+				continue
+			packet_size = length + 4
+			if len(buffer) < packet_size:
+				break
+			payload = bytes(buffer[3 : 3 + length])
+			checksum = buffer[3 + length]
+			del buffer[:packet_size]
+			if ((sum(payload) + checksum) & 0xFF) == 0xFF:
+				yield payload
+
+
+def decode_payload(payload):
+	result = {}
+	index = 0
+	while index < len(payload):
+		code = payload[index]
+		index += 1
+		if code == 0xAA:  
+			while index < len(payload) and payload[index] == 0xAA:
+				index += 1
+			if index >= len(payload):
+				break
+			code = 0x100 + payload[index]
+			index += 1
+
+		if code >= 0x80:
+			if index >= len(payload):
+				break
+			size = payload[index]
+			index += 1
+			raw = payload[index : index + size]
+			if len(raw) != size:
+				break
+			index += size
+			if code == 0x80 and size == 2:
+				result.setdefault("raw_eeg", []).append(
+					int.from_bytes(raw, "big", signed=True)
+				)
+			elif code == 0x83 and size == 24:
+				bands = ("delta", "theta", "low_alpha", "high_alpha",
+						 "low_beta", "high_beta", "low_gamma", "mid_gamma")
+				result["eeg_power"] = {
+					name: int.from_bytes(raw[offset : offset + 3], "big")
+					for name, offset in zip(bands, range(0, 24, 3))
+				}
+		else:
+			if index >= len(payload):
+				break
+			value = payload[index]
+			index += 1
+			names = {0x02: "signal_quality", 0x04: "attention", 0x05: "meditation"}
+			result[names.get(code, f"code_{code:02x}")] = value
+	return result
+
+
+def main():
+	parser = argparse.ArgumentParser(
+		description="Read concentration input from cock and run an action per level."
+	)
+	parser.add_argument("port", help="serial port, such as COM5 or /dev/rfcomm0")
+	parser.add_argument("--baud", type=int, default=57600)
+	args = parser.parse_args()
+
+	cock_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cock")
+	process = subprocess.Popen(
+		[sys.executable, cock_script, args.port, "--baud", str(args.baud)],
+		stdout=subprocess.PIPE,
+		text=True,
+	)
+
+	try:
+		print(f"Listening to cock on {args.port}; press Ctrl+C to stop.")
+		for line in process.stdout:
+			line = line.strip()
+			if not line:
+				continue
+			try:
+				readings = json.loads(line)
+			except json.JSONDecodeError:
+				continue
+			run_category_action(readings.get("category"), readings)
+	except KeyboardInterrupt:
+		pass
+	finally:
+		process.terminate()
+		process.wait()
+
+
+if __name__ == "__main__":
+	main()

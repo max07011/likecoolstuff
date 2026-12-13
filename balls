@@ -1,0 +1,75 @@
+import argparse
+import json
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+
+
+def load_sensor_module():
+	script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "penis")
+	loader = importlib.machinery.SourceFileLoader("sensor", script)
+	spec = importlib.util.spec_from_loader(loader.name, loader)
+	module = importlib.util.module_from_spec(spec)
+	loader.exec_module(module)
+	return module
+
+
+def classify_concentration(readings):
+	signal_quality = readings.get("signal_quality")
+	attention = readings.get("attention")
+
+	if signal_quality is None or attention is None:
+		return "not_connected"
+	if signal_quality >= 200:
+		return "not_connected"
+	if attention < 40:
+		return "low_concentration"
+	if attention < 70:
+		return "medium_concentration"
+	return "high_concentration"
+
+
+def main():
+	parser = argparse.ArgumentParser(
+		description="Decode sensor readings and classify concentration."
+	)
+	parser.add_argument("port", help="serial port, such as COM5 or /dev/rfcomm0")
+	parser.add_argument("--baud", type=int, default=57600)
+	args = parser.parse_args()
+
+	try:
+		from importlib import import_module
+		serial = import_module("serial")
+	except ImportError as exc:
+		raise SystemExit("Install pyserial with: python -m pip install pyserial") from exc
+
+	sensor = load_sensor_module()
+
+	with serial.Serial(args.port, args.baud, timeout=0.1) as connection:
+		print(f"Listening on {args.port}; press Ctrl+C to stop.", file=sys.stderr)
+		try:
+			for payload in sensor.read_packets(connection):
+				readings = sensor.decode_payload(payload)
+				if not readings:
+					continue
+				readings["timestamp"] = time.time()
+				category = classify_concentration(readings)
+				print(
+					json.dumps(
+						{
+							"category": category,
+							"concentration": readings.get("attention"),
+							"signal_quality": readings.get("signal_quality"),
+							"timestamp": readings.get("timestamp"),
+						}
+					),
+					flush=True,
+				)
+		except KeyboardInterrupt:
+			pass
+
+
+if __name__ == "__main__":
+	main()
